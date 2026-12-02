@@ -134,7 +134,7 @@ export function createComments({
       await load();
       openPanel();
       toast('评论已添加', 'ok');
-    }, onPdfRegion ? () => { onPdfRegion({ source: true, question: '检查当前源码选区的表述与引用' }); } : null);
+    });
   };
 
   /* ---------- CodeMirror 扩展 ---------- */

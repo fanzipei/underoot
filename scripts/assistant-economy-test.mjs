@@ -3,7 +3,10 @@ const BASE=process.env.BASE_URL;let calls=0;let captured;let mode='normal';let h
 const check=(name,value)=>{assert.ok(value,name);console.log('✓',name);count++;};
 async function req(url,cookie='',method='GET',body){const r=await fetch(BASE+url,{method,headers:{cookie,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});return{status:r.status,data:await r.json().catch(()=>({})),cookie:r.headers.get('set-cookie')?.split(';')[0]};}
 const mock=http.createServer(async(r,res)=>{let text='';for await(const b of r)text+=b;captured=JSON.parse(text);calls++;if(hold){hold=false;await new Promise((r)=>{release=r;});}
-const content=mode==='malformed'?'not JSON':JSON.stringify({suggestions:mode==='repair'?[
+const content=mode==='malformed'?'not JSON':mode==='paper'?JSON.stringify({comments:[
+ {path:'included.tex',quote:'Evidence from the included section.',comment:'建议交代这条证据的来源。'},
+ {path:'unrelated.tex',quote:'This is an unrelated source.',comment:'不可写入'},
+]}):JSON.stringify({suggestions:mode==='repair'?[
  {title:'修正命令拼写',detail:'补上命令名称缺少的字母。',path:'main.tex',before:'\\textb{Evidence}',after:'\\textbf{Evidence}',category:'consistency'},
 ]:[{title:'谨慎表达',detail:'保持结果范围。',path:'main.tex',before:'teh bounded finding',after:'the bounded finding',category:'language'},{title:'弱化结论',detail:'按范围陈述。',path:'main.tex',before:'We report',after:'We cautiously report',category:'consistency'},{title:'非上下文文件',path:'other.tex',before:'other',after:'invented'}]});
 res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{content}}],usage:{prompt_tokens:123,completion_tokens:45,total_tokens:168}}));});
@@ -80,5 +83,35 @@ try{
  check('接受修复只改目标 LaTeX 片段',applied.data.applied===true&&
   (await req('/api/projects/'+pid+'/file?path=main.tex',repairUser)).data.content===source.replace('\\textb{Evidence}','\\textbf{Evidence}'));
  if(engine) check('写回 AI 建议后真实重新编译成功',(await compile()).data.ok===true);
+ if (engine) {
+  await write(source);
+  const advice = await req(base+'/review',repairUser,'POST',{...repair,engine:'wasm-pdftex',autoCompileRepair:true,planKey:repairPreview.data.key});
+  check('无法试编译时给文字建议且不写回源码',advice.data.repair?.applied===false&&!!advice.data.repair?.detail&&
+   (await req('/api/projects/'+pid+'/file?path=main.tex',repairUser)).data.content===source);
+  const result = await req(base+'/review',repairUser,'POST',{...repair,engine,autoCompileRepair:true,planKey:repairPreview.data.key});
+  check('试编译通过的最小修复自动写回并保留其他源码',result.data.repair?.applied===true&&
+   (await req('/api/projects/'+pid+'/file?path=main.tex',repairUser)).data.content===source.replace('\\textb{Evidence}','\\textbf{Evidence}'));
+  check('自动修复后实际编译成功',(await compile()).data.ok===true);
+ }
+ const paper='\\documentclass{article}\n\\begin{document}\n\\input{included}\n\\end{document}';
+ await write(paper);
+ await req('/api/projects/'+pid+'/file',owner,'POST',{path:'included.tex',content:'Evidence from the included section.'});
+ await req('/api/projects/'+pid+'/file',owner,'POST',{path:'unrelated.tex',content:'This is an unrelated source.'});
+ const plan=await req(base+'/paper-review/plan',owner);
+ check('全文批注包括论文引用文件而不包含无关草稿',plan.data.files.includes('included.tex')&&!plan.data.files.includes('unrelated.tex'));
+ mode='paper';
+ const job=await req(base+'/paper-review',owner,'POST',{consent:true,fingerprint:plan.data.fingerprint});
+ assert.equal(job.status,202);
+ let state;
+ for(let i=0;i<50;i++){
+  state=(await req(base+'/paper-review/'+job.data.id,owner)).data;
+  if(state.status!=='running')break;
+  await new Promise(resolve=>setTimeout(resolve,50));
+ }
+ const comments=(await req('/api/projects/'+pid+'/comments',owner)).data.comments || [];
+ check('AI 批注定位到引用文件并且完全保留原文',state.status==='done'&&state.count===1&&
+  comments.some(c=>c.path==='included.tex'&&c.from===0&&c.body.startsWith('【AI 建议】'))&&
+  (await req('/api/projects/'+pid+'/file?path=main.tex',owner)).data.content===paper&&
+  (await req('/api/projects/'+pid+'/file?path=included.tex',owner)).data.content==='Evidence from the included section.');
  console.log(`Assistant economy integration: ${count}/${count} passed`);
 }finally{release?.();await new Promise((r)=>mock.close(r));}

@@ -380,12 +380,20 @@ export async function renderEditor(root, projectId, { user, onExit, onUserUpdate
         indentOnInput(),
         bracketMatching(),
         closeBrackets(),
-        EditorView.domEventHandlers({mousedown(event,editor){
-          if(event.button!==0||event.detail!==1||event.shiftKey||event.altKey||event.ctrlKey||event.metaKey)return false;
-          const sel=editor.state.selection.main,pos=editor.posAtCoords({x:event.clientX,y:event.clientY});
-          if(!sel.empty&&pos!=null&&pos>=sel.from&&pos<=sel.to)editor.dispatch({selection:{anchor:pos},userEvent:'select.pointer'});
-          return false;
-        }}),
+        EditorView.domEventHandlers({
+          mousedown(event, editor) {
+            if (event.button!==0 || event.detail>1 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false;
+            const pos = editor.posAtCoords({x:event.clientX,y:event.clientY}, false);
+            if (!editor.state.selection.main.empty && pos!==null) {
+              editor.dispatch({selection:{anchor:pos},userEvent:'select.pointer'});
+            }
+            return false;
+          },
+          dragstart(event) {
+            event.preventDefault();
+            return true;
+          },
+        }),
         autocompletion({ override: [projectCompletions], activateOnTyping: true, icons: false }),
         rectangularSelection(),
         crosshairCursor(),
@@ -453,7 +461,7 @@ export async function renderEditor(root, projectId, { user, onExit, onUserUpdate
   });
   view.dispatch({ effects: commentComp.reconfigure(comments.extension) });
   research = createResearchTools({ root, project, user, view, pdfViewer, assistantEnabled, getActivePath: () => activePath,
-    openFile, compile, onOpen: () => comments?.closePanel() });
+    openFile, compile, onOpen: () => comments?.closePanel(), onPaperReview: async id => { await comments.load(); comments.focusThread(id); } });
   root.querySelector('#btn-assistant').onclick = () => research.open();
   let sideTab='files',historyMode='project';
   function showSide(name){
@@ -1069,8 +1077,8 @@ export async function renderEditor(root, projectId, { user, onExit, onUserUpdate
     };
     els.logBody.innerHTML = problems.map((p, i) => {
       const dependency = p.level === 'err' && missingTeXDependency(p.message);
-      const canRepair = canEdit && assistantEnabled && p.level === 'err' && !dependency &&
-        Number.isSafeInteger(p.line) && p.line > 0 && repairPath(p) &&
+      const canRepair = canEdit && assistantEnabled && p.level === 'err' &&
+        (dependency || (Number.isSafeInteger(p.line) && p.line > 0 && repairPath(p))) &&
         !/^(?:Emergency stop|Fatal error occurred)/i.test(p.message);
       return `
       <div class="problem ${p.level}" data-problem="${i}">
@@ -1078,7 +1086,7 @@ export async function renderEditor(root, projectId, { user, onExit, onUserUpdate
         <span class="msg"><b>${escapeHtml(p.message)}</b>${p.detail ? `<div style="color:var(--muted);font-size:11.5px">${escapeHtml(p.detail)}</div>` : ''}
           ${p.hint ? `<div class="problem-hint">${escapeHtml(p.hint)}</div>` : ''}
           ${dependency ? '<div class="problem-hint">编译环境缺少此文件，请安装相应宏包或切换到已安装该宏包的编译器。</div>' : ''}</span>
-        ${canRepair ? `<button type="button" class="btn btn-sm" data-ai-repair="${i}">AI 修复</button>` : ''}
+        ${canRepair ? `<button type="button" class="btn btn-sm" data-ai-repair="${i}" title="发送一条报错及附近源码；通过试编译的修复会自动应用">AI 建议</button>` : ''}
         <span class="loc">${p.file ? escapeHtml(p.file) : ''}${p.line ? `:${p.line}` : ''}</span>
       </div>`;
     }).join('');
@@ -1086,7 +1094,7 @@ export async function renderEditor(root, projectId, { user, onExit, onUserUpdate
       button.onclick = event => {
         event.stopPropagation();
         const problem = problems[Number(button.dataset.aiRepair)];
-        research?.previewCompileRepair(repairPath(problem), problem);
+        research?.repairCompile(repairPath(problem)||project.mainFile, problem, res.engine);
       };
     });
     els.logBody.querySelectorAll('[data-problem]').forEach((row) => {

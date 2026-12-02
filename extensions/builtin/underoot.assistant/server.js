@@ -8,6 +8,7 @@ import { flushProject, syncExternalWrite, broadcastProject } from '../../../serv
 import { aiConfig, callModel, remoteJSON } from '../../../server/ai-service.js';
 import { reviewContext, contextHash, ReviewBudget, REVIEW_POLICY } from './context.mjs';
 import { diagnosticSource, missingTeXDependency } from '../../../src/shared/compile-diagnostic.js';
+import { verifyCompileRepair } from './compile-repair.js';
 const reviewBudget=new ReviewBudget();const reviewCache=new Map();const reviewInFlight=new Set();
 function textSources(project) {
   const result = [];
@@ -154,9 +155,10 @@ export function reviewPlan(project, body={}, userId='') {
   if (body.automatic || body.pdf || body.sendImages || typeof message !== 'string' || !message.trim() || message.length > 300) {
    throw failure(400, '编译修复仅接受一条报错和对应源码');
   }
-  if (missingTeXDependency(message)) throw failure(400, '缺失的宏包或文档类需要修复编译环境');
-  context = diagnosticSource(content, line);
-  if (!context?.content.trim()) throw failure(409, '报错位置已变化，请重新编译');
+  const dependency = missingTeXDependency(message);
+  if (dependency && !body.autoCompileRepair) throw failure(400, '缺失的宏包或文档类需要修复编译环境');
+  context = dependency ? {from:0,to:0,content:'',chars:0} : diagnosticSource(content, line);
+  if (!context || (!dependency && !context.content.trim())) throw failure(409, '报错位置已变化，请重新编译');
   diagnostic = { message: message.trim(), line };
  } else {
   context = reviewContext(content,{from:from||0,to:to??from??0,automatic:body.automatic===true});
@@ -169,7 +171,7 @@ export function reviewPlan(project, body={}, userId='') {
 export async function review(project, body) {
  flushProject(project.id);
  const local=localReview(project);for(const item of local)storeSuggestion(project,item);
- let modelCount=0;let economy=null;
+ let modelCount=0;let economy=null;let repair=null;
  if(body.useAI){
   if(body.consent!==true)throw failure(400,'调用模型前需同意发送当前段落');
   const userId=body.actorId||'legacy';const plan=reviewPlan(project,body,userId);
@@ -219,13 +221,28 @@ export async function review(project, body) {
     const unique=at>=0&&plan.content.indexOf(before,at+1)<0;
     const exactFrom=unique?plan.from+at:Number.isInteger(item.from)&&item.from>=plan.from&&item.from+before.length<=plan.to?item.from:undefined;
     const grounded=before&&at>=0&&exactFrom!==undefined;
-    storeSuggestion(project,{...item,from:exactFrom,after:grounded?item.after:null,source:'model',contextKey:plan.key,pdf:body.pdf});modelCount++;
+    const proposal={...item,from:exactFrom,after:grounded?item.after:null,source:'model',contextKey:plan.key,pdf:body.pdf};
+    if (plan.diagnostic && body.autoCompileRepair) {
+      const verified = grounded && await verifyCompileRepair(project,proposal,body.engine,plan.diagnostic.message);
+      if (verified) {
+        const id = storeSuggestion(project,{...proposal,contextKey:plan.key+':'+crypto.randomUUID()});
+        repair = {applied:decideSuggestion(project,id,'accepted',userId).applied,title:String(item.title||'编译修复').slice(0,160)};
+      } else {
+        const note = {...proposal,after:null};
+        storeSuggestion(project,note);
+        repair = {applied:false,title:String(item.title||'编译建议').slice(0,160),detail:String(item.detail||'请手动核对报错和源码').slice(0,600),
+          ...(grounded && typeof proposal.after==='string' ? {before:proposal.before,after:proposal.after.slice(0,3500)} : {})};
+      }
+      modelCount++;
+      break;
+    }
+    storeSuggestion(project,proposal);modelCount++;
    }catch{/* Invalid paths cannot be stored. */}
   }
   economy.budget=reviewBudget.status(userId);
  }
  broadcastProject(project.id,{type:'assistant:changed'});
- return{suggestions:suggestions(project.id),localCount:local.length,modelCount,configured:aiConfig().configured,economy};
+ return{suggestions:suggestions(project.id),localCount:local.length,modelCount,configured:aiConfig().configured,economy,repair};
 }
 
 export async function literature(project, body, lookup = remoteJSON) {
