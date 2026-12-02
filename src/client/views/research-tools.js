@@ -141,7 +141,7 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
       <div class="assistant-controls" ${assistantEnabled ? '' : 'hidden'}><div class="src-note">${aiStatus.configured ? `模型：${e(aiStatus.model)}` : '尚未配置 API；本地检查可直接使用'} · ${roleLabel[project.role] || ''}</div>
       <textarea class="input" id="assistant-focus" rows="2" placeholder="例如：检查结论是否过度推断；图 2 与正文的说法是否一致…">${e(focus)}</textarea>
       <div class="assistant-buttons"><button class="btn btn-sm" id="assistant-local" ${!canReview || busy ? 'disabled' : ''}>本地全文检查</button><button class="btn btn-primary btn-sm" id="assistant-ai" ${!canReview || busy || !aiStatus.configured ? 'disabled' : ''}>${busy ? '检查中…' : '预览 AI 段落检查'}</button><button class="btn btn-sm" id="assistant-selection" ${!canReview || busy ? 'disabled' : ''}>选区建议</button><button class="btn btn-sm" id="assistant-literature" ${!canReview || busy ? 'disabled' : ''}>查找文献</button></div><p class="assistant-economy" role="status">${e(economyText)}</p>
-      ${draft?`<div class="assistant-request"><b>将发送 ${e(draft.plan.path)} 的 ${draft.plan.chars} 字符${draft.plan.cacheHit?' · 可复用缓存':''}</b><p class="src-note">范围 ${draft.plan.from}–${draft.plan.to}，输出上限 ${draft.plan.maxOutputTokens} token。${draft.body.sendImages?'本次包含明确选择的图片。':'仅发送下方片段，不附加其他文件或图片。'}${draft.plan.truncatedSelection?' 选区过长，仅检查下方显示片段；未显示部分不会发送。':''}</p><pre>${e(draft.plan.content)}</pre><div class="assistant-buttons"><button class="btn btn-primary btn-sm" id="assistant-send">${draft.plan.cacheHit?'复用已有检查':'发送本段并检查'}</button><button class="btn btn-sm" id="assistant-discard">取消</button></div></div>`:''}
+      ${draft?`<div class="assistant-request"><b>将发送 ${e(draft.plan.path)} 的 ${draft.plan.chars} 字符${draft.plan.cacheHit?' · 可复用缓存':''}</b><p class="src-note">范围 ${draft.plan.from}–${draft.plan.to}，输出上限 ${draft.plan.maxOutputTokens} token。${draft.body.sendImages?'本次包含明确选择的图片。':'仅发送下方片段，不附加其他文件或图片。'}${draft.plan.truncatedSelection?' 选区过长，仅检查下方显示片段；未显示部分不会发送。':''}</p>${draft.plan.diagnostic?`<p class="src-note">编译报错 · 第 ${draft.plan.diagnostic.line} 行</p><pre>${e(draft.plan.diagnostic.message)}</pre>`:''}<pre>${e(draft.plan.content)}</pre><div class="assistant-buttons"><button class="btn btn-primary btn-sm" id="assistant-send">${draft.plan.cacheHit?'复用已有检查':draft.plan.diagnostic?'发送并生成修复':'发送本段并检查'}</button><button class="btn btn-sm" id="assistant-discard">取消</button></div></div>`:''}
       <label class="research-check"><input type="checkbox" id="assistant-auto" ${automaticLocal ? 'checked' : ''} ${!canReview ? 'disabled' : ''} />编辑后自动本地检查</label>
       <label class="research-check"><input type="checkbox" id="assistant-auto-ai" ${automaticModel ? 'checked' : ''} ${!canReview || !aiStatus.configured ? 'disabled' : ''} />轻量自动 AI（仅修改段落，默认关闭）</label>
       <label class="research-check"><input type="checkbox" id="assistant-images" ${sendImagesOpt?'checked':''} ${aiStatus.vision ? '' : 'disabled'} />本次手动检查发送圈选截图或最多 2 张项目插图</label><p class="src-note">Alt+K 就地提问 · Alt+Enter 接受预览 · Esc 关闭。自动模式停笔 45 秒、累计修改 ≥40 字符才触发；每次 ≤2200 字符，最多每 90 秒一次、每 10 分钟三次，不发送图片。</p>
@@ -193,6 +193,9 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
       catch(err){toast(err.message,'err');return;}
     }
     if(automatic)return executeReview(body,true);
+    return prepareReview(body);
+  }
+  async function prepareReview(body) {
     if(!aiStatus.configured){try{aiStatus=await api.get('/api/workspace/ai/status');}catch(err){toast(err.message,'err');return;}}
     if(!aiStatus.configured){toast('请先配置模型 API，或使用本地检查','err');return;}
     try{
@@ -368,6 +371,12 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
   refresh().catch(() => {});
   return {
     open, close, openHistory, openDerive, openTemplate,
+    async previewCompileRepair(path, problem) {
+      if (!editable || !assistantEnabled || busy || destroyed) return;
+      await prepareReview({useAI:true, consent:true, path, compileProblem:{
+        message:problem.message.slice(0,300), line:problem.line
+      }});
+    },
     onPdfRegion(region) { selectedRegion = region.source ? null : { page: region.page, rect: region.rect }; focus = region.question || '请检查选中区域的论述、引用与插图一致性'; open(); },
     async getPdfSelection() { if (!selectedRegion) throw new Error('请先在 PDF 中圈选区域并交给助手'); return pdfViewer.getRegionContext(selectedRegion.page, selectedRegion.rect); },
     scheduleReview(update) {

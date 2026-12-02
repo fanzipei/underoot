@@ -1,3 +1,4 @@
+import {missingTeXDependency} from '../../shared/compile-diagnostic.js';
 import {sourceHighlight,highlightSource} from '../source-highlight.js';
 import {openCompileHistory} from '../compile-history.js';
 import {recentLog} from '../../shared/compile-log.js';
@@ -1062,13 +1063,32 @@ export async function renderEditor(root, projectId, { user, onExit, onUserUpdate
       els.logBody.innerHTML = `<div class="log-empty">${res.ok ? '没有错误或警告 🎉' : '编译失败，请查看「编译日志」标签页'}</div>`;
       return;
     }
-    els.logBody.innerHTML = problems.map((p, i) => `
+    const repairPath = p => {
+      const file = p.file?.replace(/\\/g,'/').replace(/^\.\//,'') || project.mainFile;
+      return /\.(tex|bib)$/i.test(file||'') && findFile(tree,file) ? file : null;
+    };
+    els.logBody.innerHTML = problems.map((p, i) => {
+      const dependency = p.level === 'err' && missingTeXDependency(p.message);
+      const canRepair = canEdit && assistantEnabled && p.level === 'err' && !dependency &&
+        Number.isSafeInteger(p.line) && p.line > 0 && repairPath(p) &&
+        !/^(?:Emergency stop|Fatal error occurred)/i.test(p.message);
+      return `
       <div class="problem ${p.level}" data-problem="${i}">
         <span class="sq"></span>
         <span class="msg"><b>${escapeHtml(p.message)}</b>${p.detail ? `<div style="color:var(--muted);font-size:11.5px">${escapeHtml(p.detail)}</div>` : ''}
-          ${p.hint ? `<div class="problem-hint">${escapeHtml(p.hint)}</div>` : ''}</span>
+          ${p.hint ? `<div class="problem-hint">${escapeHtml(p.hint)}</div>` : ''}
+          ${dependency ? '<div class="problem-hint">编译环境缺少此文件，请安装相应宏包或切换到已安装该宏包的编译器。</div>' : ''}</span>
+        ${canRepair ? `<button type="button" class="btn btn-sm" data-ai-repair="${i}">AI 修复</button>` : ''}
         <span class="loc">${p.file ? escapeHtml(p.file) : ''}${p.line ? `:${p.line}` : ''}</span>
-      </div>`).join('');
+      </div>`;
+    }).join('');
+    els.logBody.querySelectorAll('[data-ai-repair]').forEach(button => {
+      button.onclick = event => {
+        event.stopPropagation();
+        const problem = problems[Number(button.dataset.aiRepair)];
+        research?.previewCompileRepair(repairPath(problem), problem);
+      };
+    });
     els.logBody.querySelectorAll('[data-problem]').forEach((row) => {
       row.onclick = () => {
         const p = problems[Number(row.dataset.problem)];

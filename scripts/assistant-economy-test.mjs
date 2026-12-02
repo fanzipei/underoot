@@ -3,7 +3,9 @@ const BASE=process.env.BASE_URL;let calls=0;let captured;let mode='normal';let h
 const check=(name,value)=>{assert.ok(value,name);console.log('✓',name);count++;};
 async function req(url,cookie='',method='GET',body){const r=await fetch(BASE+url,{method,headers:{cookie,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});return{status:r.status,data:await r.json().catch(()=>({})),cookie:r.headers.get('set-cookie')?.split(';')[0]};}
 const mock=http.createServer(async(r,res)=>{let text='';for await(const b of r)text+=b;captured=JSON.parse(text);calls++;if(hold){hold=false;await new Promise((r)=>{release=r;});}
-const content=mode==='malformed'?'not JSON':JSON.stringify({suggestions:[{title:'谨慎表达',detail:'保持结果范围。',path:'main.tex',before:'teh bounded finding',after:'the bounded finding',category:'language'},{title:'弱化结论',detail:'按范围陈述。',path:'main.tex',before:'We report',after:'We cautiously report',category:'consistency'},{title:'非上下文文件',path:'other.tex',before:'other',after:'invented'}]});
+const content=mode==='malformed'?'not JSON':JSON.stringify({suggestions:mode==='repair'?[
+ {title:'修正命令拼写',detail:'补上命令名称缺少的字母。',path:'main.tex',before:'\\textb{Evidence}',after:'\\textbf{Evidence}',category:'consistency'},
+]:[{title:'谨慎表达',detail:'保持结果范围。',path:'main.tex',before:'teh bounded finding',after:'the bounded finding',category:'language'},{title:'弱化结论',detail:'按范围陈述。',path:'main.tex',before:'We report',after:'We cautiously report',category:'consistency'},{title:'非上下文文件',path:'other.tex',before:'other',after:'invented'}]});
 res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{content}}],usage:{prompt_tokens:123,completion_tokens:45,total_tokens:168}}));});
 mock.listen(0,'127.0.0.1');await once(mock,'listening');
 try{
@@ -47,5 +49,36 @@ try{
  check('未登录不能查看发送范围',(await req(base+'/review/plan','','POST',body())).status===401);
  await req('/api/workspace/ai/config',admin,'PUT',{baseUrl:`http://127.0.0.1:${mock.address().port}/v1`,model:'fixture-fast-model',tokenLimitField:'max_tokens'});
  check('管理员可切换兼容输出参数',(await req('/api/workspace/ai/config',admin)).data.tokenLimitField==='max_tokens');
+ const repairEmail='repair-fixture@latex.studio', repairPassword='RepairFixture42!';
+ await req('/api/auth/register','','POST',{email:repairEmail,name:'Repair fixture',password:repairPassword});
+ const pending=(await req('/api/admin/users?status=pending',admin)).data.users.find(u=>u.email===repairEmail);
+ await req('/api/admin/users/'+pending.id+'/review',admin,'POST',{status:'active'});
+ const repairUser=(await req('/api/auth/login','','POST',{email:repairEmail,password:repairPassword})).cookie;
+ await req('/api/projects/'+pid+'/members',owner,'POST',{email:repairEmail,role:'editor'});
+ source=['\\documentclass{article}','\\begin{document}','DO_NOT_SEND_DISTANT_TEXT',...Array(8).fill('Ordinary context.'),'\\textb{Evidence}','\\end{document}'].join('\n');
+ source=source.replace('DO_NOT_SEND_DISTANT_TEXT','% DO_NOT_SEND_DISTANT_TEXT');
+ await write(source);
+ const tools=(await req('/api/system/engines',repairUser)).data.engines || [];
+ const engine=tools.find(t=>t.id==='latexmk')?.id;
+ const compile=()=>req('/api/projects/'+pid+'/compile',repairUser,'POST',{engine,force:true,clean:true});
+ const initial=engine?await compile():null;
+ const problem=initial?.data.errors?.find(error=>error.line===12 && /Undefined control sequence/i.test(error.message));
+ if(engine) check('真实编译日志定位到待修复命令',!initial.data.ok&&!!problem);
+ const repair={useAI:true,consent:true,path:'main.tex',compileProblem:{message:problem?.message||'Undefined control sequence.',line:12}};
+ const repairPreview=await req(base+'/review/plan',repairUser,'POST',repair);
+ check('编译修复预览只包含报错和附近源码',repairPreview.status===200&&repairPreview.data.scope==='compile-repair'&&repairPreview.data.content.includes('\\textb')&&!repairPreview.data.content.includes('DO_NOT_SEND'));
+ const countBefore=calls;
+ check('编译修复需先预览，缺宏包走环境提示',(await req(base+'/review',repairUser,'POST',repair)).status===400&&
+  (await req(base+'/review/plan',repairUser,'POST',{...repair,compileProblem:{line:12,message:"LaTeX Error: File \x60algorithm.sty' not found."}})).status===400&&calls===countBefore);
+ mode='repair';
+ const proposed=await req(base+'/review',repairUser,'POST',{...repair,planKey:repairPreview.data.key});
+ const fix=proposed.data.suggestions?.find(s=>s.title==='修正命令拼写');
+ check('模型收到编译诊断，写回前先生成可预览建议',fix?.canApply&&calls===countBefore+1&&
+  JSON.parse(captured.messages[1].content).compilerError.message===repair.compileProblem.message&&
+  (await req('/api/projects/'+pid+'/file?path=main.tex',repairUser)).data.content===source);
+ const applied=await req(base+'/suggestions/'+fix.id,repairUser,'PATCH',{status:'accepted'});
+ check('接受修复只改目标 LaTeX 片段',applied.data.applied===true&&
+  (await req('/api/projects/'+pid+'/file?path=main.tex',repairUser)).data.content===source.replace('\\textb{Evidence}','\\textbf{Evidence}'));
+ if(engine) check('写回 AI 建议后真实重新编译成功',(await compile()).data.ok===true);
  console.log(`Assistant economy integration: ${count}/${count} passed`);
 }finally{release?.();await new Promise((r)=>mock.close(r));}
