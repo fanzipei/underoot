@@ -127,6 +127,7 @@ export async function callModel(instruction, input, images = [], options = {}) {
   } });
   const text = response.choices?.[0]?.message?.content;
   options.onUsage?.(response.usage||null);
+  if (options.allowEmptyText && text == null && response.choices?.[0]?.finish_reason === 'length') return '';
   if (typeof text !== 'string' || text.length > 150000) throw failure(502, '模型没有返回可用文本');
   return text;
 }

@@ -181,7 +181,7 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
       const files = plan.files.slice(0,12).join('、');
       const approved = await confirmDialog({
         title:'发送论文源码生成批注',
-        message:`将把 ${plan.files.length} 个 TeX 文件（${files}${plan.files.length>12?'等':''}，共 ${plan.chars} 字符）发送给当前配置的模型，预计调用 ${plan.calls} 次。生成结果会作为项目评论显示。${plan.warnings.length?' 有动态或缺失的引用文件未能读取。':''}`,
+        message:`将把 ${plan.files.length} 个 TeX 文件（${files}${plan.files.length>12?'等':''}，共 ${plan.chars} 字符）发送给当前配置的模型，预计调用 ${plan.calls} 次，含自动重试最多 ${plan.maxCalls} 次。生成结果会作为项目评论显示。${plan.warnings.length?' 有动态或缺失的引用文件未能读取。':''}`,
         confirmText:'发送全文'
       });
       if (!approved || destroyed) return;
@@ -194,12 +194,12 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
         const result = await api.get(`${base}/paper-review/${id}`);
         if (result.status==='error') throw Error(result.error);
         if (result.status==='done') {
-          economyText = `已添加 ${result.count} 条 AI 批注`;
+          economyText = `已添加 ${result.count} 条 AI 批注${result.failed ? `，${result.failed} 个分块未能生成有效批注` : ''}`;
           toast(economyText,'ok');
           if (result.count) await onPaperReview?.(result.first);
           break;
         }
-        economyText = `正在生成全文批注 · ${result.done}/${result.total}`;
+        economyText = `${result.retrying ? '模型正在重新生成当前分块的批注' : '正在生成全文批注'} · ${result.done}/${result.total}`;
         if (opened) paint();
       }
     } catch (error) { economyText = error.message; toast(error.message,'err'); }

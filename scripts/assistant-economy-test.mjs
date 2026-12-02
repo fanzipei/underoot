@@ -1,15 +1,17 @@
 import assert from'node:assert/strict';import http from'node:http';import{once}from'node:events';
 const BASE=process.env.BASE_URL;let calls=0;let captured;let mode='normal';let hold=false;let release;let count=0;
+const paperNote={path:'included.tex',quote:'Evidence from the included section.',comment:'建议交代这条证据的来源。'};
+let paperReplies=[];
 const check=(name,value)=>{assert.ok(value,name);console.log('✓',name);count++;};
 async function req(url,cookie='',method='GET',body){const r=await fetch(BASE+url,{method,headers:{cookie,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});return{status:r.status,data:await r.json().catch(()=>({})),cookie:r.headers.get('set-cookie')?.split(';')[0]};}
 const mock=http.createServer(async(r,res)=>{let text='';for await(const b of r)text+=b;captured=JSON.parse(text);calls++;if(hold){hold=false;await new Promise((r)=>{release=r;});}
-const content=mode==='malformed'?'not JSON':mode==='paper'?JSON.stringify({comments:[
- {path:'included.tex',quote:'Evidence from the included section.',comment:'建议交代这条证据的来源。'},
+const content=mode==='paper-sequence'?paperReplies.shift():mode==='malformed'?'not JSON':mode==='paper'?JSON.stringify({comments:[
+ paperNote,
  {path:'unrelated.tex',quote:'This is an unrelated source.',comment:'不可写入'},
 ]}):JSON.stringify({suggestions:mode==='repair'?[
  {title:'修正命令拼写',detail:'补上命令名称缺少的字母。',path:'main.tex',before:'\\textb{Evidence}',after:'\\textbf{Evidence}',category:'consistency'},
 ]:[{title:'谨慎表达',detail:'保持结果范围。',path:'main.tex',before:'teh bounded finding',after:'the bounded finding',category:'language'},{title:'弱化结论',detail:'按范围陈述。',path:'main.tex',before:'We report',after:'We cautiously report',category:'consistency'},{title:'非上下文文件',path:'other.tex',before:'other',after:'invented'}]});
-res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{content}}],usage:{prompt_tokens:123,completion_tokens:45,total_tokens:168}}));});
+res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{content},finish_reason:content===null?'length':'stop'}],usage:{prompt_tokens:123,completion_tokens:45,total_tokens:168}}));});
 mock.listen(0,'127.0.0.1');await once(mock,'listening');
 try{
  const owner=(await req('/api/auth/login','','POST',{email:'demo@latex.studio',password:'demo1234'})).cookie;
@@ -100,18 +102,44 @@ try{
  const plan=await req(base+'/paper-review/plan',owner);
  check('全文批注包括论文引用文件而不包含无关草稿',plan.data.files.includes('included.tex')&&!plan.data.files.includes('unrelated.tex'));
  mode='paper';
- const job=await req(base+'/paper-review',owner,'POST',{consent:true,fingerprint:plan.data.fingerprint});
- assert.equal(job.status,202);
- let state;
- for(let i=0;i<50;i++){
-  state=(await req(base+'/paper-review/'+job.data.id,owner)).data;
-  if(state.status!=='running')break;
-  await new Promise(resolve=>setTimeout(resolve,50));
+ async function reviewPaper(plan){
+  const job=await req(base+'/paper-review',owner,'POST',{consent:true,fingerprint:plan.fingerprint});
+  assert.equal(job.status,202);
+  for(let i=0;i<50;i++){
+   const state=(await req(base+'/paper-review/'+job.data.id,owner)).data;
+   if(state.status!=='running')return state;
+   await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  assert.fail('Paper review did not finish');
  }
+ const state=await reviewPaper(plan.data);
  const comments=(await req('/api/projects/'+pid+'/comments',owner)).data.comments || [];
  check('AI 批注定位到引用文件并且完全保留原文',state.status==='done'&&state.count===1&&
   comments.some(c=>c.path==='included.tex'&&c.from===0&&c.body.startsWith('【AI 建议】'))&&
   (await req('/api/projects/'+pid+'/file?path=main.tex',owner)).data.content===paper&&
   (await req('/api/projects/'+pid+'/file?path=included.tex',owner)).data.content==='Evidence from the included section.');
+ mode='paper-sequence';
+ const recovered={...paperNote,comment:'请注明实验使用的基线。'};
+ paperReplies=[null,'<think>Review complete</think>\n以下是批注：\n```json\n'+JSON.stringify([recovered])+'\n```\n'];
+ let before=calls;
+ const retried=await reviewPaper(plan.data);
+ check('截断的响应自动重试，并读取夹有说明与代码围栏的批注',retried.status==='done'&&retried.count===1&&retried.failed===0&&calls===before+2&&
+  captured.messages[0].content.includes('previous attempt')&&captured.max_tokens===3200&&plan.data.maxCalls===2);
+ const bare={...paperNote,comment:'请说明实验基线的选择依据。'};
+ paperReplies=['批注如下：'+JSON.stringify({comments:[bare]})+'\n以上。'];
+ before=calls;
+ const wrapped=await reviewPaper(plan.data);
+ check('带自然语言前后缀的合法批注一次通过',wrapped.status==='done'&&wrapped.count===1&&calls===before+1);
+ const longPaper=paper.replace('\\input{included}',('Ordinary context.\n'.repeat(1140))+'\\input{included}');
+ await write(longPaper);
+ const split=(await req(base+'/paper-review/plan',owner)).data;
+ assert.equal(split.calls,2);
+ paperReplies=['{"comments":[','invalid',JSON.stringify({comments:[{...paperNote,comment:'请补充样本的选择条件。'}]})];
+ const partial=await reviewPaper(split);
+ check('单块两次失败后继续下一块并保留已定位的批注',partial.status==='done'&&partial.failed===1&&partial.done===2&&partial.count===1&&paperReplies.length===0);
+ paperReplies=['{"comments":[','invalid'];
+ await write(paper);
+ const failed=await reviewPaper(plan.data);
+ check('全部分块失败时提示重新生成且不新增批注',failed.status==='error'&&failed.failed===1&&failed.count===0&&paperReplies.length===0);
  console.log(`Assistant economy integration: ${count}/${count} passed`);
 }finally{release?.();await new Promise((r)=>mock.close(r));}
