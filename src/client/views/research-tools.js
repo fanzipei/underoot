@@ -114,6 +114,7 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
   const editable = ['owner', 'editor'].includes(project.role);
   const canReview = project.role !== 'viewer';
   let items = [], opened = false, destroyed = false, busy = false, timer;
+  let refreshId = 0;
   let filter = 'pending', category = 'all', selectedRegion = null;
   let aiStatus = { configured: false }, economyText = '', repairAdvice = null;
   const localAutoKey = `ls.assistant.auto.${user.id}.${project.id}`;
@@ -122,8 +123,9 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
 
   async function refresh() {
     if (destroyed) return;
+    const request = ++refreshId;
     const [data, status] = await Promise.all([api.get(`${base}/suggestions`), api.get('/api/workspace/ai/status')]);
-    if (destroyed) return;
+    if (destroyed || request !== refreshId) return;
     const changed=JSON.stringify(items)!==JSON.stringify(data.suggestions)||JSON.stringify(aiStatus)!==JSON.stringify(status);
     items = data.suggestions; aiStatus = status;
     if (opened&&changed&&!panel.contains(document.activeElement)) paint();
@@ -140,12 +142,12 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
       <p class="assistant-economy" role="status">${e(economyText)}</p>
       ${repairAdvice?`<article class="assistant-card"><b>${e(repairAdvice.title||'编译建议')}</b><p>${e(repairAdvice.detail||'')}</p>${repairAdvice.after!==undefined?`<pre class="diff-removed">${e(repairAdvice.before)}</pre><pre class="diff-added">${e(repairAdvice.after)}</pre>`:''}</article>`:''}
       <label class="research-check"><input type="checkbox" id="assistant-auto" ${automaticLocal ? 'checked' : ''} ${!canReview ? 'disabled' : ''} />编辑后自动本地检查</label>
-      <div class="research-search"><select class="input" id="assistant-filter"><option value="pending">当前待处理</option><option value="all">全部建议</option><option value="accepted">已接受</option><option value="rejected">已拒绝</option><option value="stale">原文已变化</option></select><select class="input" id="assistant-category"><option value="all">所有类型</option><option value="language">语言</option><option value="writing">论述</option><option value="citation">引用</option><option value="figure">插图</option><option value="consistency">一致性</option></select></div></div>
+      <div class="research-search"><select class="input" id="assistant-filter"><option value="pending">当前待处理</option><option value="all">全部建议</option><option value="accepted">已接受</option><option value="rejected">已忽略</option><option value="stale">原文已变化</option></select><select class="input" id="assistant-category"><option value="all">所有类型</option><option value="language">语言</option><option value="writing">论述</option><option value="citation">引用</option><option value="figure">插图</option><option value="consistency">一致性</option></select></div></div>
       <div class="assistant-list">${shown.length ? shown.map((s) => `<article class="assistant-card" data-suggestion="${s.id}"><button class="assistant-location" data-locate="${s.id}"><b>${e(s.title)}</b><span>${e(s.path)}${s.pdf ? ` · PDF 第 ${s.pdf.page} 页` : ''} · ${s.source === 'model' ? 'AI' : s.source === 'crossref' ? 'Crossref' : s.source === 'plugin' ? '插件：' + e(s.pluginName || s.pluginId) : '本地规则'}</span></button><p>${e(s.detail)}</p>
         ${s.references.map((r) => `<a href="${e(r.url)}" target="_blank" rel="noopener noreferrer">${e(r.title)}</a>`).join('')}
-        ${s.before || s.after ? `<details><summary>查看修改位置与方式</summary><pre class="diff-removed">${e(s.before || '')}</pre>${s.after !== null ? `<pre class="diff-added">${e(s.after)}</pre>` : '<p class="src-note">这是一条审阅意见，需要作者手动修改。</p>'}</details>` : ''}
+        ${s.before || s.after ? `<details><summary>${s.unusedBibKey ? '查看待删除的文献' : '查看修改位置与方式'}</summary><pre class="diff-removed">${e(s.before || '')}</pre>${s.unusedBibKey ? '' : s.after !== null ? `<pre class="diff-added">${e(s.after)}</pre>` : '<p class="src-note">这是一条审阅意见，需要作者手动修改。</p>'}</details>` : ''}
         ${s.stale ? '<p class="src-note">原文已变化，请重新检查后再应用此建议。</p>' : ''}
-        ${s.status === 'pending' && editable && !(s.source==='model' && s.canApply) ? `<div class="assistant-buttons"><button class="btn btn-primary btn-sm" data-accept="${s.id}" ${s.stale && s.canApply ? 'disabled' : ''}>${s.canApply ? '接受并应用' : '接受（手动落实）'}</button><button class="btn btn-sm" data-reject="${s.id}">不接受</button></div>` : `<span class="badge">${s.status === 'accepted' ? (s.canApply ? '已接受' : '已接受 · 待手动落实') : s.status === 'rejected' ? '未接受' : '待作者处理'}</span>`}</article>`).join('') : '<div class="comments-empty">全文 AI 建议会出现在评论面板。</div>'}</div>`;
+        ${s.status === 'pending' && editable && !(s.source==='model' && s.canApply) ? `<div class="assistant-buttons"><button class="btn btn-primary btn-sm" data-accept="${s.id}" ${s.stale && s.canApply ? 'disabled' : ''}>${s.unusedBibKey ? '接受' : s.canApply ? '接受并应用' : '接受（手动落实）'}</button><button class="btn btn-sm" data-reject="${s.id}">忽略</button></div>` : `<span class="badge">${s.status === 'accepted' ? (s.canApply ? '已接受' : '已接受 · 待手动落实') : s.status === 'rejected' ? '已忽略' : '待作者处理'}</span>`}</article>`).join('') : '<div class="comments-empty">全文 AI 建议会出现在评论面板。</div>'}</div>`;
     panel.querySelector('#assistant-close').onclick = close;
     panel.querySelector('#assistant-config').onclick = () => openAiSettings(user);
     panel.querySelector('#assistant-filter').value = filter;
@@ -263,10 +265,19 @@ export function createResearchTools({ root, project, user, view, pdfViewer, getA
   async function decide(id, status) {
     try {
       const result = await api.patch(`${base}/suggestions/${id}`, { status });
-        if (result.applied && assistantEnabled) await api.post(`${base}/review`, {}).catch(() => {});
+      if (destroyed) return;
+      refreshId++;
+      items = items.map(item=>item.id === id ? {...item,status,stale:false} : item);
+      if (opened) paint();
+      toast(result.removedBibKey ? '已移除参考文献条目，修改前版本已保留' : result.applied ? '修改已应用，应用前版本已保留' : status === 'accepted' ? '已接受，请按建议手动落实' : '已忽略此建议', 'ok');
+      if (result.applied) {
+        if (assistantEnabled) {
+          await api.post(`${base}/review`, {}).catch(() => {});
+        }
+        if (!destroyed) compile(false);
+      }
       await refresh();
-      toast(result.applied ? '修改已应用，应用前版本已保留' : status === 'accepted' ? '已接受，请按建议手动落实' : '已保留原文', 'ok');
-      if (result.applied) compile(false);
+      if (opened && !destroyed) paint();
     } catch (error) { toast(error.message, 'err'); }
   }
   async function openHistory(mount = null) {

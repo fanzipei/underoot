@@ -9,24 +9,29 @@ import { aiConfig, callModel, remoteJSON } from '../../../server/ai-service.js';
 import { reviewContext, contextHash, ReviewBudget, REVIEW_POLICY } from './context.mjs';
 import { diagnosticSource, missingTeXDependency } from '../../../src/shared/compile-diagnostic.js';
 import { verifyCompileRepair } from './compile-repair.js';
+import { bibliographyIndex } from './bibliography.js';
 const reviewBudget=new ReviewBudget();const reviewCache=new Map();const reviewInFlight=new Set();
-function textSources(project) {
+function bibliographySources(project) {
+  return sourceFiles(project).filter(file=>/\.(tex|bib)$/i.test(file.path))
+    .map(file=>({path:file.path,content:file.buffer.toString('utf8')}));
+}
+function textSources(sources) {
   const result = [];
   let total = 0;
-  for (const file of sourceFiles(project)) {
-    if (!/\.(tex|bib)$/i.test(file.path)) continue;
-    if (file.buffer.length > 1024 * 1024 || total + file.buffer.length > 2 * 1024 * 1024) continue;
-    total += file.buffer.length;
-    result.push({ path: file.path, content: file.buffer.toString('utf8') });
+  for (const file of sources) {
+    const size = Buffer.byteLength(file.content);
+    if (size > 1024 * 1024 || total + size > 2 * 1024 * 1024) continue;
+    total += size;
+    result.push(file);
   }
   return result;
 }
 const withoutComments = (text) => text.replace(/(?<!\\)%[^\n]*/g, (s) => ' '.repeat(s.length));
 
 export function localReview(project) {
-  const files = textSources(project);
-  const bib = new Set();
-  const cites = new Set();
+  const sources = bibliographySources(project);
+  const files = textSources(sources);
+  const bibliography = bibliographyIndex(sources);
   const labels = new Set();
   const refs = new Set();
   const findings = [];
@@ -34,10 +39,8 @@ export function localReview(project) {
     path: file.path, title, detail, category, from, before, after, source: 'local',
   });
   for (const file of files) {
-    if (/\.bib$/i.test(file.path)) for (const match of file.content.matchAll(/@\w+\s*\{\s*([^,\s]+)/g)) bib.add(match[1]);
     if (/\.tex$/i.test(file.path)) {
       const clean = withoutComments(file.content);
-      for (const m of clean.matchAll(/\\(?:[a-zA-Z]*cite[a-zA-Z]*)(?:\[[^\]]*\])*\s*\{([^}]+)\}/g)) m[1].split(',').forEach((key) => cites.add(key.trim()));
       for (const m of clean.matchAll(/\\label\{([^}]+)\}/g)) labels.add(m[1]);
       for (const m of clean.matchAll(/\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}/g)) m[1].split(',').forEach((key) => refs.add(key.trim()));
     }
@@ -45,7 +48,7 @@ export function localReview(project) {
   for (const file of files.filter((f) => /\.tex$/i.test(f.path))) {
     const clean = withoutComments(file.content);
     for (const m of clean.matchAll(/\\(?:[a-zA-Z]*cite[a-zA-Z]*)(?:\[[^\]]*\])*\s*\{([^}]+)\}/g)) {
-      for (const key of m[1].split(',').map((v) => v.trim())) if (!bib.has(key)) add(file, `缺少参考文献：${key}`, '正文使用了该引用键，但项目中的 .bib 未找到对应条目。请核对拼写或补全真实文献；手写 thebibliography 或外部数据库的条目需人工确认。', 'citation', m.index, file.content.slice(m.index, m.index + m[0].length));
+      for (const key of m[1].split(',').map((v) => v.trim())) if (key !== '*' && !bibliography.counts.has(key)) add(file, `缺少参考文献：${key}`, '正文使用了该引用键，但项目中的 .bib 未找到对应条目。请核对拼写或补全真实文献；手写 thebibliography 或外部数据库的条目需人工确认。', 'citation', m.index, file.content.slice(m.index, m.index + m[0].length));
     }
     for (const m of clean.matchAll(/\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}/g)) {
       for (const key of m[1].split(',').map((v) => v.trim())) if (!labels.has(key)) add(file, `未找到标签：${key}`, '核对图表或公式标签与正文引用是否一致。', 'consistency', m.index, m[0]);
@@ -79,11 +82,20 @@ export function localReview(project) {
     for (const m of clean.matchAll(typo)) add(file, '可能的拼写错误：teh', '可替换为 the；请检查上下文。', 'language', m.index, 'teh', 'the');
   }
   for (const file of files.filter((f) => /\.bib$/i.test(f.path))) {
-    for (const m of file.content.matchAll(/@\w+\s*\{\s*([^,\s]+)/g)) if (!cites.has(m[1]) && !files.some((f) => /\\nocite\{\*\}/.test(f.content))) {
-      add(file, `文献尚未引用：${m[1]}`, '该条目存在于参考文献库，但未检测到正文引用。检查是否应加入相关工作，或保留为备用文献。不要为了增加引用而引用无关文献。', 'citation', m.index, m[0]);
+    for (const {key,from,to} of bibliography.entriesByPath.get(file.path) || []) {
+      if (to-from > 20000 || !bibliography.isUnused(key)) continue;
+      findings.push({path:file.path,title:'文献尚未引用：'+key,detail:'接受后将从参考文献库移除该条目，并保留修改前的版本。',category:'citation',
+        from,before:file.content.slice(from,to),after:'',source:'local',unusedBibKey:key});
     }
   }
   return findings.slice(0, 80);
+}
+
+function unusedBibKey(item) {
+  if (item.source !== 'local' || item.category !== 'citation' || !/\.bib$/i.test(item.path)) return null;
+  if (item.unusedBibKey) return item.unusedBibKey;
+  const key = item.before?.match(/^@\w+\s*\{\s*([^,\s]+)$/)?.[1];
+  return key && item.after === null && item.title === ('文献尚未引用：'+key).slice(0,160) ? key : null;
 }
 
 function normalizeSuggestion(project, input) {
@@ -104,6 +116,7 @@ function normalizeSuggestion(project, input) {
     sourceHash: digest(content), canApply, category: String(input.category || 'writing').slice(0, 40),
     source: ['local', 'model', 'crossref', 'plugin'].includes(input.source) ? input.source : 'model',
     ...(input.contextKey?{contextKey:input.contextKey}:{}),
+    ...(input.source === 'local' && input.unusedBibKey ? { unusedBibKey:input.unusedBibKey } : {}),
     ...(input.source === 'plugin' ? { pluginId: input.pluginId, pluginName: input.pluginName } : {}),
     references: Array.isArray(input.references) ? input.references.filter((r) => /^https:\/\/(doi\.org|api\.crossref\.org)\//.test(r.url || '')).slice(0, 5) : [],
     ...(input.pdf ? { pdf: input.pdf } : {}),
@@ -111,9 +124,17 @@ function normalizeSuggestion(project, input) {
 }
 function storeSuggestion(project, value) {
   const suggestion = normalizeSuggestion(project, value);
+  if (suggestion.unusedBibKey) {
+    const prior = db.prepare("SELECT id,status FROM assistant_suggestions WHERE project_id=? AND status IN ('pending','rejected') AND json_extract(payload,'$.path')=? AND json_extract(payload,'$.source')='local' AND (json_extract(payload,'$.unusedBibKey')=? OR (json_extract(payload,'$.title')=? AND json_extract(payload,'$.category')='citation' AND json_extract(payload,'$.after') IS NULL)) ORDER BY (status='rejected') DESC, created_at DESC LIMIT 1")
+      .get(project.id,suggestion.path,suggestion.unusedBibKey,suggestion.title);
+    if (prior) {
+      if (prior.status === 'pending') db.prepare('UPDATE assistant_suggestions SET payload=?,updated_at=? WHERE id=?').run(JSON.stringify(suggestion),Date.now(),prior.id);
+      return prior.id;
+    }
+  }
   // Do not resurrect rejected/accepted findings automatically on every idle check.
   const fingerprint = digest(JSON.stringify([suggestion.path, suggestion.title, suggestion.before, suggestion.after, suggestion.contextKey||suggestion.sourceHash, suggestion.pluginId || '']));
-  const prior = db.prepare('SELECT id FROM assistant_suggestions WHERE project_id=? AND json_extract(payload,\'$.fingerprint\')=?').get(project.id, fingerprint);
+  const prior = !suggestion.unusedBibKey && db.prepare('SELECT id FROM assistant_suggestions WHERE project_id=? AND json_extract(payload,\'$.fingerprint\')=?').get(project.id, fingerprint);
   if (prior) {
     if(suggestion.contextKey)db.prepare("UPDATE assistant_suggestions SET payload=?,updated_at=? WHERE id=? AND status='pending'").run(JSON.stringify({...suggestion,fingerprint}),Date.now(),prior.id);
     return prior.id;
@@ -128,15 +149,27 @@ export function storePluginSuggestion(project, input, plugin) {
 }
 export function suggestions(projectId) {
   const hashes = new Map();
-  return db.prepare('SELECT * FROM assistant_suggestions WHERE project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 150').all(projectId)
+  const unused = new Map();
+  const rows = db.prepare('SELECT * FROM assistant_suggestions WHERE project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 150').all(projectId)
     .map((row) => {
       const item = JSON.parse(row.payload);
       if (!hashes.has(item.path)) {
         try { hashes.set(item.path, digest(fs.readFileSync(resolveInside(projectDir(projectId), item.path)))); }
         catch { hashes.set(item.path, null); }
       }
-      return { ...item, id: row.id, status: row.status, createdAt: row.created_at, stale: row.status === 'pending' && hashes.get(item.path) !== item.sourceHash };
+      const key = unusedBibKey(item);
+      const result = { ...item, id: row.id, status: row.status, createdAt: row.created_at, stale: row.status === 'pending' && hashes.get(item.path) !== item.sourceHash };
+      if (key && row.status !== 'accepted') {
+        const identity = JSON.stringify([item.path,key]);
+        const previous = unused.get(identity);
+        if (!previous || (previous.status !== 'rejected' && (row.status === 'rejected' || (previous.after === null && item.after === '')))) unused.set(identity,result);
+        result.unusedBibKey = key;
+        result.canApply = true;
+        result.detail = '接受后将从参考文献库移除该条目，并保留修改前的版本。';
+      }
+      return result;
     });
+  return rows.filter(item=>!item.unusedBibKey || item.status === 'accepted' || unused.get(JSON.stringify([item.path,item.unusedBibKey])) === item);
 }
 
 export function reviewPlan(project, body={}, userId='') {
@@ -266,13 +299,24 @@ export function decideSuggestion(project, id, status, userId) {
   if (!row) throw failure(404, '建议不存在');
   if (row.status !== 'pending') throw failure(409, '这条建议已处理，请刷新列表');
   const suggestion = JSON.parse(row.payload);
-  if (status === 'accepted' && suggestion.canApply) {
+  const bibKey = unusedBibKey(suggestion);
+  const applied = status === 'accepted' && !!(bibKey || suggestion.canApply);
+  if (applied) {
     flushProject(project.id);
     const full = resolveInside(projectDir(project.id), suggestion.path);
     const content = fs.readFileSync(full, 'utf8');
     if (digest(content) !== suggestion.sourceHash || content.slice(suggestion.from, suggestion.to) !== suggestion.before) throw failure(409, '源文件已变化，请重新检查后再应用；没有修改任何内容');
-    snapshot(project.id, userId, `应用 AI 建议前：${suggestion.title}`, 'assistant', true);
-    const updated = content.slice(0, suggestion.from) + suggestion.after + content.slice(suggestion.to);
+    let {from,to,after} = suggestion;
+    if (bibKey) {
+      const bibliography = bibliographyIndex(bibliographySources(project));
+      const entry = bibliography.entriesByPath.get(suggestion.path)?.find(item=>item.key === bibKey && item.from === from);
+      if (!entry || !bibliography.isUnused(bibKey)) throw failure(409, '此文献已被引用或无法安全确认其用途，未删除条目');
+      to = entry.to;
+      after = '';
+      Object.assign(suggestion,{unusedBibKey:bibKey,canApply:true,before:content.slice(from,to),to,after});
+    }
+    snapshot(project.id, userId, `应用建议前：${suggestion.title}`, 'assistant', true);
+    const updated = content.slice(0, from) + after + content.slice(to);
     fs.writeFileSync(full, updated, 'utf8');
     syncExternalWrite(project.id, suggestion.path, updated);
     recordVersion({ projectId: project.id, path: suggestion.path, content: updated, authorId: userId, force: true });
@@ -280,7 +324,7 @@ export function decideSuggestion(project, id, status, userId) {
     snapshot(project.id, userId, `应用建议：${suggestion.title}`, 'assistant', true);
     broadcastProject(project.id, { type: 'file:changed', path: suggestion.path });
   }
-  db.prepare('UPDATE assistant_suggestions SET status=?,updated_at=?,actor_id=? WHERE id=?').run(status, Date.now(), userId, id);
+  db.prepare('UPDATE assistant_suggestions SET status=?,updated_at=?,actor_id=?,payload=? WHERE id=?').run(status, Date.now(), userId, JSON.stringify(suggestion), id);
   broadcastProject(project.id, { type: 'assistant:changed' });
-  return { ok: true, applied: status === 'accepted' && !!suggestion.canApply, path: suggestion.path };
+  return { ok: true, applied, path:suggestion.path, removedBibKey:applied ? bibKey : null };
 }

@@ -80,7 +80,11 @@ try {
   const base = `/api/workspace/projects/${pid}`;
   const source = '\\documentclass{article}\n\\usepackage{graphicx}\n\\title{Reliable research}\n\\author{Test Author}\n\\begin{document}\n\\maketitle\n\\section{Introduction}\nUNIQUE_WORKSPACE_ANCHOR and teh finding.\\cite{missing}\n\\begin{figure}\\includegraphics[width=.5\\linewidth]{figure.png}\\end{figure}\n\\section{Conclusion}\nThe measured result is 42.\n\\end{document}\n';
   await req(`/api/projects/${pid}/file?path=main.tex`, owner, 'PUT', { content: source });
-  await req(`/api/projects/${pid}/file?path=refs.bib`, owner, 'PUT', { content: '@article{unused,title={Known research},year={2020}}\n' });
+  const unusedRecord = '@article(unused,\n  title = "{Nested {title}} (with parentheses)",\n  year = {2020}\n)';
+  const bibSource = '@string{venue = "Proceedings"}\n@comment{Leave this comment intact.}\n' + unusedRecord
+    + '\n@article{ignoreme,title={Kept in the library}}\n@proceedings{parent,title={Venue}}\n'
+    + '@inproceedings{child,title={Cited work},crossref={parent}}\n';
+  await req(`/api/projects/${pid}/file?path=refs.bib`, owner, 'PUT', { content: bibSource });
   const image = fs.readFileSync(new URL('../server/templates/graphics/figure.png', import.meta.url));
   const upload = new FormData(); upload.append('files', new Blob([image]), 'figure.png');
   await req(`/api/projects/${pid}/upload`, owner, 'POST', upload);
@@ -128,6 +132,30 @@ try {
   check('不配置 API 也可执行本地审阅', checked.status === 200 && checked.data.suggestions.length > 0);
   check('本地检测缺失引用', checked.data.suggestions.some((s) => s.title.includes('缺少参考文献')));
   check('本地检测未引用 BibTeX', checked.data.suggestions.some((s) => s.title.includes('文献尚未引用')));
+  const unused = checked.data.suggestions.find(s=>s.unusedBibKey === 'unused');
+  const ignoredBib = checked.data.suggestions.find(s=>s.unusedBibKey === 'ignoreme');
+  const texUrl = `/api/projects/${pid}/file?path=main.tex`;
+  const bibUrl = `/api/projects/${pid}/file?path=refs.bib`;
+  const decideBib = (id,status) => req(`${base}/suggestions/${id}`,owner,'PATCH',{status});
+  check('未引用建议预览完整条目，排除交叉引用目标和 BibTeX 指令',unused?.before===unusedRecord&&unused.canApply&&unused.after===''&&
+    !checked.data.suggestions.some(s=>['parent','venue'].includes(s.unusedBibKey)));
+  await req(texUrl,owner,'PUT',{content:source+'\\nocite { * }\n'});
+  check('通配保留文献时拒绝删除旧建议',(await decideBib(unused.id,'accepted')).status===409);
+  await req(texUrl,owner,'PUT',{content:source+'\\citeauthor* [note] {unused}\n'});
+  check('接受前检查新出现的带星号引用，BibTeX 保持原样',(await decideBib(unused.id,'accepted')).status===409&&
+    (await req(bibUrl,owner)).data.content===bibSource);
+  await req(texUrl,owner,'PUT',{content:source});
+  const ignored = await decideBib(ignoredBib.id,'rejected');
+  check('忽略只更改建议状态，BibTeX 保持原样',ignored.status===200&&!ignored.data.applied&&
+    (await req(bibUrl,owner)).data.content===bibSource);
+  const removed = await decideBib(unused.id,'accepted');
+  check('接受仅移除对应 BibTeX 条目，保留旁边条目和注释',removed.data.removedBibKey==='unused'&&removed.data.applied&&
+    (await req(bibUrl,owner)).data.content===bibSource.replace(unusedRecord,'')&&
+    (await req(texUrl,owner)).data.content===source);
+  const rechecked = (await req(base+'/review',owner,'POST',{})).data.suggestions;
+  check('同一 BibTeX 文件变化后重新检查仍保留已忽略状态',
+    rechecked.filter(s=>s.unusedBibKey==='ignoreme').length===1&&rechecked.find(s=>s.id===ignoredBib.id).status==='rejected'&&
+    rechecked.find(s=>s.id===unused.id).status==='accepted');
   check('本地检测插图缺图注与标签', checked.data.suggestions.filter((s) => s.category === 'figure').length >= 2);
   const typo = checked.data.suggestions.find((s) => s.before === 'teh');
   check('建议携带精确修改范围与替换预览', typo.canApply && source.slice(typo.from, typo.to) === 'teh' && typo.after === 'the');
